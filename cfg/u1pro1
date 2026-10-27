@@ -1,5 +1,5 @@
 SSH_TPL=
-RSYNC_TPL="nice -n 19 ionice -c 3 rsync RSYNC_OPT -aR -H --inplace --delete --compress --perms --chmod=o-rwx,g+rw,Du+rwx,Dg+rwx,Do-rwx,D-t EXCLUDE SRC DST_DIR"
+RSYNC_TPL="nice -n 19 ionice -c 3 rsync RSYNC_OPT -aR -H --delete --compress --perms --chmod=o-rwx,g+rw,Du+rwx,Dg+rwx,Do-rwx,D-t EXCLUDE SRC DST_DIR"
 BACKUP_DIR=storage
 
 DIRS=(
