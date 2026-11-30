@@ -1,6 +1,9 @@
 #!/bin/bash
 
-# set -x
+if [ -n "${DEBUG}" ]; then
+    set -x
+fi
+
 set -o pipefail
 
 if [ -f ".env" ]; then
@@ -43,7 +46,8 @@ set_var "KEEP_LAST_BACKUPS" "5"
 set_var "KEEP_FIRST_BY_UNIQ_STR_PART" "8" # Backups look 2017-01-01_15-02-02, 2017-02-01_15-02-03. First 8 symbols are markers to keep backup (For example "2017-01-" and "2017-02-")
 # End Cfg
 
-if [ -n "${TERM}" ] && [ "${TERM}" != "dumb" ] && [ "${TERM}" != "unknown" ]; then
+# Echo messages to the console only when running interactively
+if [ -t 1 ]; then
     LOG_ECHO=1
 else
     LOG_ECHO=0
