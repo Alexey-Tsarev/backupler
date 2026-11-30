@@ -34,7 +34,7 @@ fi
 
 sshfs_umount
 
-CMD="sshfs -p ${DST_PORT} -o StrictHostKeyChecking=no ${DST_USER}@${DST_HOST}:/ ${MNT_POINT}"
+CMD="sshfs -p ${DST_PORT} -o StrictHostKeyChecking=accept-new ${DST_USER}@${DST_HOST}:/ ${MNT_POINT}"
 log "Trying to mount remote fs, run: ${CMD}"
 ${CMD}
 CMD_ec="$?"
