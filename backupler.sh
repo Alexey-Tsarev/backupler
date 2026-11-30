@@ -1,6 +1,9 @@
 #!/bin/bash
 
-# set -x
+if [ -n "${DEBUG}" ]; then
+    set -x
+fi
+
 set -o pipefail
 
 if [ -f ".env" ]; then
@@ -27,21 +30,24 @@ set_var "ARCHIVE_DATE_MASK" "+%Y-%m-%d_%H-%M-%S"
 set_var "LOG_MSG_DATE_MASK" "+%Y-%m-%d %H:%M:%S.%Z"
 set_var "UMASK" "0007"
 set_var "DB_ARCH_NAME_EXT" ".gz"
-set_var "SSH_TPL" "ssh -q -T -x -o ServerAliveInterval=60 -o StrictHostKeyChecking=no -o Compression=yes -p DST_PORT DST_USER@DST_HOST"
+set_var "SSH_TPL" "ssh -q -T -x -o ServerAliveInterval=60 -o StrictHostKeyChecking=accept-new -o Compression=yes -p DST_PORT DST_USER@DST_HOST"
 set_var "RSYNC_OPT" "--timeout=1200 --verbose --partial --progress"
-set_var "RSYNC_TPL" "nice -n 19 ionice -c 3 rsync RSYNC_OPT -aR -H --delete --perms --chmod=u+rw,g+rw,o-rwx,Du+rwx,Dg+rwx,Do-rwx,D-t -e \"ssh -q -T -x -p DST_PORT -o ServerAliveInterval=60 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o Compression=yes\" EXCLUDE SRC DST_USER@DST_HOST:DST_DIR"
+set_var "RSYNC_TPL" "nice -n 19 ionice -c 3 rsync RSYNC_OPT -aR -H --delete --perms --chmod=u+rw,g+rw,o-rwx,Du+rwx,Dg+rwx,Do-rwx,D-t -e \"ssh -q -T -x -p DST_PORT -o ServerAliveInterval=60 -o StrictHostKeyChecking=accept-new -o Compression=yes\" EXCLUDE SRC DST_USER@DST_HOST:DST_DIR"
 set_var "RSYNC_RETRIES" "5"
+set_var "RSYNC_RETRY_SLEEP" "60"
 set_var "MYSQL_CMD" "mysql"
-set_var "MYSQL_GET_ALL_DB_NAMES_TPL" "MYSQL_CMD --host=MYSQL_HOST --user=MYSQL_USER --password=MYSQL_PASS --skip-column-names -e \"show databases\""
+set_var "MYSQL_AUTH_OPT" "--host=MYSQL_HOST --user=MYSQL_USER --password=MYSQL_PASS"
+set_var "MYSQL_GET_ALL_DB_NAMES_TPL" "MYSQL_CMD MYSQL_AUTH_OPT --skip-column-names -e \"show databases\""
 set_var "MYSQL_DUMP_TMP_DIR" "/tmp"
 set_var "MYSQL_DUMP_CMD" "mysqldump"
-set_var "MYSQL_DUMP_TPL" "MYSQL_DUMP_CMD --host=MYSQL_HOST --user=MYSQL_USER --password=MYSQL_PASS --skip-lock-tables --quick --extended-insert --disable-keys --databases DB_NAME | pigz -c --best > DB_ARCH_NAME"
+set_var "MYSQL_DUMP_TPL" "MYSQL_DUMP_CMD MYSQL_AUTH_OPT --skip-lock-tables --quick --extended-insert --disable-keys --databases DB_NAME | pigz -c --best > DB_ARCH_NAME"
 set_var "POST_CMD_TPL" "eval ./final.sh > LOG_FILE.final.txt 2>&1 ; { grep --color=never \" - Error: \| - Start: \| - Dir: \| - Dump DB: \| - Finish$\|rsync error\|Rsync exit code\" LOG_FILE | grep -v --color=never \"Rsync exit code: 0\"; } | { [ -n \"${REMOTE_CMD_LOCAL_DIR}\" ] && SSH_TPL /backup/send_backup_logs.sh \"Backup:\ $1\" || ./send_backup_logs.sh \"Backup: $1\"; }"
 set_var "KEEP_LAST_BACKUPS" "5"
 set_var "KEEP_FIRST_BY_UNIQ_STR_PART" "8" # Backups look 2017-01-01_15-02-02, 2017-02-01_15-02-03. First 8 symbols are markers to keep backup (For example "2017-01-" and "2017-02-")
 # End Cfg
 
-if [ -n "${TERM}" ] && [ "${TERM}" != "dumb" ] && [ "${TERM}" != "unknown" ]; then
+# Echo messages to the console only when running interactively
+if [ -t 1 ]; then
     LOG_ECHO=1
 else
     LOG_ECHO=0
@@ -53,7 +59,6 @@ fi
 log() {
     local msg=""
     local echo_opt=""
-    local msg=""
 
     if [ "$2" != "0" ]; then
         msg="$(date "+%Y-%m-%d %H:%M:%S,%3N %Z") - "
@@ -80,19 +85,22 @@ print_stderr() {
 # $1 - rsync command
 # $2 - log file
 rsync_with_retries() {
+    local i
     for i in $(seq 1 "${RSYNC_RETRIES}"); do
-        log "Run rsync (attempt: ${i}/${RSYNC_RETRIES}): ${rsync_cmd}"
+        log "Run rsync (attempt: ${i}/${RSYNC_RETRIES}): $1"
 
         eval "$1" >> "$2" 2>&1
-        local rsync_ec="$?"
+        rsync_ec="$?"
         log "Rsync exit code: ${rsync_ec}"
         echo "$(date) - Rsync exit code: ${rsync_ec}" >> "$2"
 
         if [ "${rsync_ec}" -eq 0 ]; then
             break
-        elif [ "${rsync_ec}" -eq 255 ]; then
-            log "Exit ${rsync_ec}"
-            exit "${rsync_ec}"
+        fi
+
+        if [ "${i}" -lt "${RSYNC_RETRIES}" ]; then
+            log "Rsync failed, retry in ${RSYNC_RETRY_SLEEP}s"
+            sleep "${RSYNC_RETRY_SLEEP}"
         fi
     done
 }
@@ -126,6 +134,8 @@ if [ "${source_ec}" -ne 0 ]; then
 fi
 
 umask "${UMASK}"
+RSYNC_HAD_ERROR=""
+RSYNC_LAST_ERROR_EC=""
 dt="$(date "${ARCHIVE_DATE_MASK}")"
 log_dir="${LOG_DIR}/${cfg}/${dt}"
 log_file="${log_dir}/${dt}${LOG_EXT}"
@@ -255,6 +265,13 @@ for dirs_iterator in "${!DIRS[@]}"; do
 
     rsync_log="${log_dir}/$(date "${ARCHIVE_DATE_MASK}")${dir//\//_}${LOG_EXT}"
     rsync_with_retries "${rsync_cmd}" "${rsync_log}"
+
+    if [ "${rsync_ec}" -ne 0 ]; then
+        log "Error: rsync failed for ${dir} after ${RSYNC_RETRIES} attempts (exit code: ${rsync_ec})"
+        RSYNC_HAD_ERROR=1
+        RSYNC_LAST_ERROR_EC="${rsync_ec}"
+    fi
+
     log "Completed dir: ${dir}"
 done
 
@@ -264,6 +281,7 @@ if [ -n "${MYSQL_HOST}" ]; then
 
     mysql_cmd="${MYSQL_GET_ALL_DB_NAMES_TPL}"
     mysql_cmd="${mysql_cmd//MYSQL_CMD/${MYSQL_CMD}}"
+    mysql_cmd="${mysql_cmd//MYSQL_AUTH_OPT/${MYSQL_AUTH_OPT}}"
     mysql_cmd="${mysql_cmd//MYSQL_HOST/${MYSQL_HOST}}"
     mysql_cmd="${mysql_cmd//MYSQL_USER/${MYSQL_USER}}"
     mysql_cmd="${mysql_cmd//MYSQL_PASS/${MYSQL_PASS}}"
@@ -292,6 +310,7 @@ ${dbs}"
 
             mysqldump_cmd="${MYSQL_DUMP_TPL}"
             mysqldump_cmd="${mysqldump_cmd//MYSQL_DUMP_CMD/${MYSQL_DUMP_CMD}}"
+            mysqldump_cmd="${mysqldump_cmd//MYSQL_AUTH_OPT/${MYSQL_AUTH_OPT}}"
             mysqldump_cmd="${mysqldump_cmd//MYSQL_HOST/${MYSQL_HOST}}"
             mysqldump_cmd="${mysqldump_cmd//MYSQL_USER/${MYSQL_USER}}"
             mysqldump_cmd="${mysqldump_cmd//MYSQL_PASS/${MYSQL_PASS}}"
@@ -313,6 +332,13 @@ ${dbs}"
 
                 rsync_log="${log_dir}/$(date "${ARCHIVE_DATE_MASK}")_mysql_${db}${LOG_EXT}"
                 rsync_with_retries "${rsync_cmd}" "${rsync_log}"
+
+                if [ "${rsync_ec}" -ne 0 ]; then
+                    log "Error: rsync failed for DB ${db} after ${RSYNC_RETRIES} attempts (exit code: ${rsync_ec})"
+                    RSYNC_HAD_ERROR=1
+                    RSYNC_LAST_ERROR_EC="${rsync_ec}"
+                fi
+
                 rm -f "${db_arch_name}"
             else
                 log "Error: Backup failed for the DB: '${db}'. Output: ${mysqldump_out}"
@@ -344,7 +370,7 @@ log "Rename backup directory, run: ${cmd}"
 eval "${cmd}"
 
 # Remove old backups
-if [ -n "${KEEP_LAST_BACKUPS}" ]; then
+if [ -z "${RSYNC_HAD_ERROR}" ] && [ -n "${KEEP_LAST_BACKUPS}" ]; then
     log "All backups list:"
     if [ -n "${backups_list}" ]; then
         log "${backups_list}" 0
@@ -395,3 +421,7 @@ fi
 # End Remove old backups
 
 log "Done"
+
+if [ -n "${RSYNC_HAD_ERROR}" ]; then
+    exit "${RSYNC_LAST_ERROR_EC}"
+fi
